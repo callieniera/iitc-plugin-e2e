@@ -1,0 +1,38 @@
+{
+  "name": "iitc-plugin-e2e",
+  "version": "0.1.0",
+  "description": "Playwright-based TypeScript library for end-to-end testing IITC plugins on desktop and smartphone browsers against official IITC-CE releases and a mocked Ingress Intel backend.",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/callieniera/iitc-plugin-e2e.git"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint .",
+    "test": "bun test"
+  },
+  "dependencies": {
+    "playwright": "^1.52.0"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.25.0",
+    "@types/bun": "^1.2.10",
+    "@types/node": "^22.15.0",
+    "eslint": "^9.25.0",
+    "typescript": "^5.8.3",
+    "typescript-eslint": "^8.31.0"
+  }
+}
