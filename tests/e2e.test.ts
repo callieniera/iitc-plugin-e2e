@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import type { Browser } from 'playwright';
 import {
+  forEachIitcBuild,
   forEachViewportMode,
   launchChromiumBrowser,
   launchIitc,
@@ -293,47 +294,52 @@ describe('Chromium E2E Harness', () => {
       const targetArchive = archives[1] ?? archives[0];
       expect(targetArchive).toBeDefined();
 
-      const results = await forEachViewportMode(async (mode) => {
-        const harness = await launchIitc({
-          browser: sharedBrowser,
-          mode,
-          iitc: { archive: targetArchive!.timestamp },
-          releaseOptions: { cacheDir: E2E_CACHE_DIR },
-          initialLocation: { lat: 22.2936, lng: 114.1696, zoom: 15 },
-          plugins: [
-            {
-              name: 'archive-smoke-plugin',
-              setup: () => {
-                (
-                  window as unknown as { __archivePluginRan?: boolean }
-                ).__archivePluginRan = true;
-              },
-            },
-          ],
-        });
+      const buildResults = await forEachIitcBuild(
+        [{ archive: targetArchive!.timestamp }],
+        async (spec) =>
+          forEachViewportMode(async (mode) => {
+            const harness = await launchIitc({
+              browser: sharedBrowser,
+              mode,
+              iitc: spec,
+              releaseOptions: { cacheDir: E2E_CACHE_DIR },
+              initialLocation: { lat: 22.2936, lng: 114.1696, zoom: 15 },
+              plugins: [
+                {
+                  name: 'archive-smoke-plugin',
+                  setup: () => {
+                    (
+                      window as unknown as { __archivePluginRan?: boolean }
+                    ).__archivePluginRan = true;
+                  },
+                },
+              ],
+            });
 
-        try {
-          const isMobile = await harness.isSmartphone();
-          const ran = await harness.page.evaluate(
-            () =>
-              Boolean(
-                (window as unknown as { __archivePluginRan?: boolean })
-                  .__archivePluginRan,
-              ),
-          );
-          const errors = harness.getPageErrors();
-          return {
-            mode,
-            isMobile,
-            ran,
-            version: harness.iitcBuild.version,
-            errorCount: errors.length,
-          };
-        } finally {
-          await harness.close();
-        }
-      });
+            try {
+              const isMobile = await harness.isSmartphone();
+              const ran = await harness.page.evaluate(
+                () =>
+                  Boolean(
+                    (window as unknown as { __archivePluginRan?: boolean })
+                      .__archivePluginRan,
+                  ),
+              );
+              const errors = harness.getPageErrors();
+              return {
+                mode,
+                isMobile,
+                ran,
+                version: harness.iitcBuild.version,
+                errorCount: errors.length,
+              };
+            } finally {
+              await harness.close();
+            }
+          }),
+      );
 
+      const results = buildResults[0] ?? [];
       expect(results).toHaveLength(2);
       expect(results[0]?.mode).toBe('desktop');
       expect(results[0]?.isMobile).toBe(false);
@@ -394,5 +400,98 @@ describe('Chromium E2E Harness', () => {
       }
     },
     30_000,
+  );
+
+  test(
+    'detects deprecation warnings attributed to a plugin while reporting none for clean plugins',
+    async () => {
+      // 1. Plugin calling a real deprecated API bundled in IITC-CE (L.LineUtil._flat)
+      const deprecatedHarness = await launchIitc({
+        browser: sharedBrowser,
+        mode: 'desktop',
+        iitc: 'release',
+        releaseOptions: { cacheDir: E2E_CACHE_DIR },
+        initialLocation: { lat: 22.2936, lng: 114.1696, zoom: 16 },
+        plugins: [
+          {
+            name: 'deprecated-api-plugin',
+            setup: () => {
+              const w = window as unknown as {
+                L?: {
+                  LineUtil?: {
+                    _flat?: (latlngs: readonly (readonly [number, number])[]) => boolean;
+                  };
+                };
+              };
+              w.L?.LineUtil?._flat?.([[22.2936, 114.1696]]);
+            },
+          },
+        ],
+      });
+
+      try {
+        const pluginWarnings = deprecatedHarness.getDeprecationWarnings({
+          source: 'plugin',
+        });
+        expect(pluginWarnings.length).toBeGreaterThanOrEqual(1);
+
+        const warning = pluginWarnings[0];
+        expect(warning).toBeDefined();
+        expect(warning?.source).toBe('plugin');
+        expect(warning?.pluginName).toBe('deprecated-api-plugin');
+        expect(warning?.message).toMatch(/deprecated/i);
+        expect(warning?.stack).toContain(
+          'iitc-plugin:deprecated-api-plugin.user.js',
+        );
+        expect(warning?.timestamp).toBeGreaterThan(0);
+
+        const allWarnings = deprecatedHarness.getDeprecationWarnings();
+        expect(allWarnings.length).toBeGreaterThanOrEqual(pluginWarnings.length);
+      } finally {
+        await deprecatedHarness.close();
+      }
+
+      // 2. Clean plugin using non-deprecated IITC & Leaflet APIs produces zero plugin warnings
+      const cleanHarness = await launchIitc({
+        browser: sharedBrowser,
+        mode: 'desktop',
+        iitc: 'release',
+        releaseOptions: { cacheDir: E2E_CACHE_DIR },
+        initialLocation: { lat: 22.2936, lng: 114.1696, zoom: 16 },
+        plugins: [
+          {
+            name: 'clean-modern-plugin',
+            setup: () => {
+              const w = window as unknown as {
+                IITC?: { utils?: { isSmartphone?: () => boolean } };
+                L?: {
+                  LineUtil?: {
+                    isFlat?: (latlngs: readonly (readonly [number, number])[]) => boolean;
+                  };
+                };
+                __cleanPluginChecks?: {
+                  isMobile: boolean;
+                  isFlat: boolean;
+                };
+              };
+              w.__cleanPluginChecks = {
+                isMobile: Boolean(w.IITC?.utils?.isSmartphone?.()),
+                isFlat: Boolean(w.L?.LineUtil?.isFlat?.([[22.2936, 114.1696]])),
+              };
+            },
+          },
+        ],
+      });
+
+      try {
+        expect(
+          cleanHarness.getDeprecationWarnings({ source: 'plugin' }),
+        ).toEqual([]);
+        expect(cleanHarness.getPageErrors()).toHaveLength(0);
+      } finally {
+        await cleanHarness.close();
+      }
+    },
+    45_000,
   );
 });

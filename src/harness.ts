@@ -3,12 +3,20 @@ import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { chromium } from 'playwright';
 import type { Browser, BrowserContext, ConsoleMessage, Page, Route } from 'playwright';
-import { createGmShimScript, wrapUserscriptWithMetadata } from './gm-shim.js';
+import {
+  createGmShimScript,
+  parseUserscriptMetadata,
+  wrapUserscriptWithMetadata,
+} from './gm-shim.js';
 import { createIntelMock } from './intel-mock.js';
 import { resolveIitcBuild, resolveOfficialPlugin } from './releases.js';
 import type {
   BrowserDevicePreset,
   ConsoleMessageEntry,
+  DeprecationSource,
+  DeprecationWarning,
+  DeprecationWarningFilter,
+  IitcBuildSpec,
   IitcHarness,
   IitcLaunchOptions,
   IntelMockController,
@@ -58,6 +66,10 @@ const SYSTEM_CHROMIUM_CANDIDATES: readonly string[] = [
 const DEFAULT_BOOT_TIMEOUT_MS = 20_000;
 const DEFAULT_HOOK_TIMEOUT_MS = 10_000;
 
+const SOURCE_URL_DIRECTIVE_RE = /\/\/[#@]\s*sourceURL=/;
+const IITC_WRAPPER_INJECT_RE =
+  /(document\.createTextNode\(\s*['"]\(['"]\s*\+\s*wrapper\s*\+\s*['"]\)\(['"]\s*\+\s*JSON\.stringify\([^)]*\)\s*\+\s*['"]\);['"])(\s*\))/g;
+
 function isIntelMockController(
   value: IntelMockOptions | IntelMockController | undefined,
 ): value is IntelMockController {
@@ -80,6 +92,144 @@ function isTeardownError(error: unknown): boolean {
     msg.includes('Browser has been closed') ||
     msg.includes('Route is already handled')
   );
+}
+
+function isDeprecationSource(value: unknown): value is DeprecationSource {
+  return value === 'plugin' || value === 'iitc' || value === 'unknown';
+}
+
+function parseDeprecationWarning(raw: unknown): DeprecationWarning | null {
+  if (typeof raw !== 'object' || raw === null) {
+    return null;
+  }
+  const obj = raw as Record<string, unknown>;
+  if (
+    typeof obj.message !== 'string' ||
+    typeof obj.stack !== 'string' ||
+    !isDeprecationSource(obj.source) ||
+    typeof obj.timestamp !== 'number'
+  ) {
+    return null;
+  }
+  const pluginName =
+    typeof obj.pluginName === 'string' && obj.pluginName.length > 0
+      ? obj.pluginName
+      : undefined;
+  return {
+    message: obj.message,
+    stack: obj.stack,
+    source: obj.source,
+    ...(pluginName !== undefined ? { pluginName } : {}),
+    timestamp: obj.timestamp,
+  };
+}
+
+function normalizePluginTagName(rawName: string): string {
+  const trimmed = rawName
+    .trim()
+    .replace(/\.user\.js$/i, '')
+    .replace(/\.js$/i, '');
+  return trimmed.length > 0 ? trimmed : 'plugin';
+}
+
+function formatPluginSourceUrl(
+  prefix: 'iitc-plugin' | 'iitc-official-plugin',
+  name: string,
+): string {
+  return `${prefix}:${encodeURIComponent(name)}.user.js`;
+}
+
+function appendSourceUrl(code: string, sourceUrl: string): string {
+  const inlineDirective = JSON.stringify(`\n//# sourceURL=${sourceUrl}`);
+  let output = code.replace(
+    IITC_WRAPPER_INJECT_RE,
+    `$1 + ${inlineDirective}$2`,
+  );
+  if (!SOURCE_URL_DIRECTIVE_RE.test(output)) {
+    output = `${output}\n//# sourceURL=${sourceUrl}\n`;
+  }
+  return output;
+}
+
+function createDeprecationTrackerScript(): string {
+  return `(function () {
+  if (window.__iitcE2eDeprecationTrackerInstalled) {
+    return;
+  }
+  window.__iitcE2eDeprecationTrackerInstalled = true;
+  window.__iitcE2eDeprecations = [];
+
+  var origWarn = console.warn;
+  var pluginFrameRe = /iitc-plugin:([^\\s:()]+?)\\.user\\.js/;
+
+  function formatArg(arg) {
+    if (typeof arg === 'string') {
+      return arg;
+    }
+    if (arg instanceof Error) {
+      return arg.message || String(arg);
+    }
+    if (arg === null || arg === undefined || typeof arg !== 'object') {
+      return String(arg);
+    }
+    try {
+      return JSON.stringify(arg);
+    } catch (_err) {
+      return String(arg);
+    }
+  }
+
+  function classifyStack(stack) {
+    var pluginMatch = pluginFrameRe.exec(stack);
+    if (pluginMatch && pluginMatch[1]) {
+      var decoded = pluginMatch[1];
+      try {
+        decoded = decodeURIComponent(pluginMatch[1]);
+      } catch (_err) {
+        // Keep raw match if URI decoding fails
+      }
+      return { source: 'plugin', pluginName: decoded };
+    }
+    if (
+      stack.indexOf('iitc-core.user.js') !== -1 ||
+      stack.indexOf('iitc-official-plugin:') !== -1
+    ) {
+      return { source: 'iitc' };
+    }
+    return { source: 'unknown' };
+  }
+
+  console.warn = function () {
+    var parts = [];
+    for (var i = 0; i < arguments.length; i += 1) {
+      parts.push(formatArg(arguments[i]));
+    }
+    var message = parts.join(' ');
+    if (/deprecated/i.test(message)) {
+      var stack = new Error().stack || '';
+      var classified = classifyStack(stack);
+      var record = {
+        message: message,
+        stack: stack,
+        source: classified.source,
+        timestamp: Date.now(),
+      };
+      if (classified.pluginName) {
+        record.pluginName = classified.pluginName;
+      }
+      window.__iitcE2eDeprecations.push(record);
+      if (typeof window.__iitcE2eReportDeprecation === 'function') {
+        try {
+          window.__iitcE2eReportDeprecation(record);
+        } catch (_err) {
+          // Ignore binding delivery errors during teardown
+        }
+      }
+    }
+    return origWarn.apply(console, arguments);
+  };
+})();
+`;
 }
 
 /**
@@ -150,6 +300,25 @@ export async function forEachViewportMode<T>(
   return results;
 }
 
+/**
+ * Convenience helper for running a callback sequentially across multiple
+ * IITC-CE build specifications (e.g., `'release'`, `{ version }`, `{ archive }`,
+ * `{ file }`).
+ */
+export async function forEachIitcBuild<T>(
+  builds: readonly IitcBuildSpec[],
+  fn: (spec: IitcBuildSpec, index: number) => Promise<T> | T,
+): Promise<readonly T[]> {
+  const results: T[] = [];
+  for (let i = 0; i < builds.length; i += 1) {
+    const spec = builds[i];
+    if (spec !== undefined) {
+      results.push(await fn(spec, i));
+    }
+  }
+  return results;
+}
+
 function buildIntelUrl(options: IitcLaunchOptions): string {
   const url = new URL('https://intel.ingress.com/');
   if (options.initialLocation) {
@@ -191,18 +360,51 @@ function buildAndroidStubScript(
 `;
 }
 
-async function resolvePluginCode(plugin: PluginInput): Promise<string> {
+function resolvePluginName(
+  plugin: PluginInput,
+  index: number,
+  rawCode?: string,
+): string {
+  if (plugin.name && plugin.name.trim().length > 0) {
+    return normalizePluginTagName(plugin.name);
+  }
+  if ('file' in plugin) {
+    return normalizePluginTagName(path.basename(plugin.file));
+  }
+  if (rawCode !== undefined) {
+    const parsed = parseUserscriptMetadata(rawCode);
+    if (parsed.name && parsed.name !== 'IITC Userscript') {
+      return normalizePluginTagName(parsed.name);
+    }
+  }
+  return `plugin-${index}`;
+}
+
+async function resolvePluginCode(
+  plugin: PluginInput,
+  index: number,
+): Promise<string> {
   if ('file' in plugin) {
     const absPath = path.resolve(plugin.file);
     const code = await fs.readFile(absPath, 'utf8');
-    return wrapUserscriptWithMetadata(code);
+    const pluginName = resolvePluginName(plugin, index, code);
+    const wrapped = wrapUserscriptWithMetadata(code, plugin.name);
+    return appendSourceUrl(
+      wrapped,
+      formatPluginSourceUrl('iitc-plugin', pluginName),
+    );
   }
   if ('code' in plugin) {
-    return wrapUserscriptWithMetadata(plugin.code, plugin.name);
+    const pluginName = resolvePluginName(plugin, index, plugin.code);
+    const wrapped = wrapUserscriptWithMetadata(plugin.code, plugin.name);
+    return appendSourceUrl(
+      wrapped,
+      formatPluginSourceUrl('iitc-plugin', pluginName),
+    );
   }
-  const pluginName = plugin.name ?? 'inline-setup-plugin';
+  const pluginName = resolvePluginName(plugin, index);
   const serializedName = JSON.stringify(pluginName).replace(/</g, '\\u003c');
-  return `(function () {
+  const wrapped = `(function () {
   var setup = ${plugin.setup.toString()};
   setup.info = {
     pluginId: ${serializedName},
@@ -220,6 +422,10 @@ async function resolvePluginCode(plugin: PluginInput): Promise<string> {
   }
 })();
 `;
+  return appendSourceUrl(
+    wrapped,
+    formatPluginSourceUrl('iitc-plugin', pluginName),
+  );
 }
 
 function isLikelyImageOrTileUrl(url: URL, resourceType: string): boolean {
@@ -405,6 +611,17 @@ export async function launchIitc(
     const consoleMessages: ConsoleMessageEntry[] = [];
     const consoleErrors: string[] = [];
     const pageErrors: Error[] = [];
+    const deprecationWarnings: DeprecationWarning[] = [];
+
+    await activePage.exposeFunction(
+      '__iitcE2eReportDeprecation',
+      (raw: unknown): void => {
+        const entry = parseDeprecationWarning(raw);
+        if (entry) {
+          deprecationWarnings.push(entry);
+        }
+      },
+    );
 
     activePage.on('console', (msg: ConsoleMessage) => {
       const entry: ConsoleMessageEntry = {
@@ -441,6 +658,8 @@ export async function launchIitc(
       }
     });
 
+    await activePage.addInitScript(createDeprecationTrackerScript());
+
     await activePage.addInitScript(
       createGmShimScript({
         initialValues: options.gmInitialValues,
@@ -458,12 +677,17 @@ export async function launchIitc(
 
     // Inject official built-in IITC plugins before IITC core boots
     for (const official of officialPluginScripts) {
+      const officialName = normalizePluginTagName(official.filename);
       await activePage.addScriptTag({
-        content: wrapUserscriptWithMetadata(official.code),
+        content: appendSourceUrl(
+          wrapUserscriptWithMetadata(official.code),
+          formatPluginSourceUrl('iitc-official-plugin', officialName),
+        ),
       });
     }
 
     // Inject user 'before-boot' plugins
+    let nextPluginIndex = 0;
     const allUserPlugins = options.plugins ?? [];
     const beforeBootPlugins = allUserPlugins.filter(
       (p) => (p.timing ?? 'before-boot') === 'before-boot',
@@ -473,13 +697,17 @@ export async function launchIitc(
     );
 
     for (const plugin of beforeBootPlugins) {
-      const scriptContent = await resolvePluginCode(plugin);
+      const scriptContent = await resolvePluginCode(plugin, nextPluginIndex);
+      nextPluginIndex += 1;
       await activePage.addScriptTag({ content: scriptContent });
     }
 
     // Inject IITC-CE core userscript
     await activePage.addScriptTag({
-      content: wrapUserscriptWithMetadata(iitcBuild.code),
+      content: appendSourceUrl(
+        wrapUserscriptWithMetadata(iitcBuild.code),
+        'iitc-core.user.js',
+      ),
     });
 
     const waitForIitcReady = async (
@@ -725,8 +953,19 @@ export async function launchIitc(
     };
 
     const loadPlugin = async (plugin: PluginInput): Promise<void> => {
-      const scriptContent = await resolvePluginCode(plugin);
+      const scriptContent = await resolvePluginCode(plugin, nextPluginIndex);
+      nextPluginIndex += 1;
       await activePage.addScriptTag({ content: scriptContent });
+    };
+
+    const getDeprecationWarnings = (
+      filter?: DeprecationWarningFilter,
+    ): readonly DeprecationWarning[] => {
+      const sourceFilter = filter?.source;
+      if (!sourceFilter || sourceFilter === 'all') {
+        return [...deprecationWarnings];
+      }
+      return deprecationWarnings.filter((w) => w.source === sourceFilter);
     };
 
     if (options.autoWait !== false) {
@@ -758,6 +997,7 @@ export async function launchIitc(
       injectPlugin: loadPlugin,
       getConsoleMessages: () => [...consoleMessages],
       getPageErrors: () => [...pageErrors],
+      getDeprecationWarnings,
       close,
     };
   } catch (err: unknown) {
