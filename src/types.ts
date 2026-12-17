@@ -284,7 +284,7 @@ export interface IntelMockController {
 }
 
 // ---------------------------------------------------------------------------
-// Playwright Harness Contract (Phase 2)
+// Playwright Harness Contract
 // ---------------------------------------------------------------------------
 
 export type ViewportMode = 'desktop' | 'smartphone';
@@ -292,7 +292,11 @@ export type ViewportMode = 'desktop' | 'smartphone';
 export type PluginTiming = 'before-boot' | 'after-boot';
 
 export type PluginInput =
-  | { readonly file: string; readonly timing?: PluginTiming }
+  | {
+      readonly file: string;
+      readonly name?: string;
+      readonly timing?: PluginTiming;
+    }
   | {
       readonly code: string;
       readonly name?: string;
@@ -317,6 +321,20 @@ export interface ConsoleMessageEntry {
   readonly type: string;
   readonly text: string;
   readonly timestamp: number;
+}
+
+export type DeprecationSource = 'plugin' | 'iitc' | 'unknown';
+
+export interface DeprecationWarning {
+  readonly message: string;
+  readonly stack: string;
+  readonly source: DeprecationSource;
+  readonly pluginName?: string;
+  readonly timestamp: number;
+}
+
+export interface DeprecationWarningFilter {
+  readonly source?: DeprecationSource | 'all';
 }
 
 export interface IitcLaunchOptions {
@@ -367,5 +385,8 @@ export interface IitcHarness {
   injectPlugin(plugin: PluginInput): Promise<void>;
   getConsoleMessages(): readonly ConsoleMessageEntry[];
   getPageErrors(): readonly Error[];
+  getDeprecationWarnings(
+    filter?: DeprecationWarningFilter,
+  ): readonly DeprecationWarning[];
   close(): Promise<void>;
 }

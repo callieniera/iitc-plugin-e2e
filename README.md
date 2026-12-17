@@ -5,7 +5,8 @@ Playwright-based TypeScript library for end-to-end testing [IITC-CE](https://iit
 ## Features
 
 - **Desktop & Smartphone Browsers**: Built-in `DESKTOP_PRESET` (`1280x800`) and `SMARTPHONE_PRESET` (`390x844`, touch + Android Mobile UA so `IITC.utils.isSmartphone()` is `true` natively), plus `forEachViewportMode()` for matrix testing.
-- **Official & Archived IITC-CE Builds**: Automatically fetches and disk-caches `'release'`, `{ archive: 'YYYY-MM-DD_HH-MM' }`, `{ version: '0.42.0' }`, `{ file: './local.user.js' }`, or `{ url }` — plus matching official built-in IITC plugins (`officialPlugins: ['bookmarks', 'draw-tools']`).
+- **Official & Archived IITC-CE Builds**: Automatically fetches and disk-caches `'release'`, `{ archive: 'YYYY-MM-DD_HH-MM' }`, `{ version: '0.42.0' }`, `{ file: './local.user.js' }`, or `{ url }` — plus matching official built-in IITC plugins (`officialPlugins: ['bookmarks', 'draw-tools']`) and `forEachIitcBuild()`.
+- **Deprecation Warning Detection**: Captures `console.warn` deprecation messages with stack attribution (`'plugin' | 'iitc' | 'unknown'`) and `pluginName` via `harness.getDeprecationWarnings()`.
 - **Greasemonkey / Tampermonkey Shims**: Injects `unsafeWindow`, `GM_info`, `GM_getValue`/`GM_setValue`/`GM_deleteValue`/`GM_listValues`, `GM_addStyle`, `GM_xmlhttpRequest`, and async `GM.*` APIs so unmodified `.user.js` plugins run as-is.
 - **Stateful Mock Intel Backend**: Intercepts `https://intel.ingress.com/` and `/r/*` RPCs (`getEntities`, `getPortalDetails`, `getPlexts`, `getGameScore`, `getRegionScoreDetails`, `redeemReward`) with exact upstream IITC-CE wire formats, route overrides, and request inspection.
 - **Deterministic & Fast**: Stubs external map tiles with 1x1 transparent PNGs by default and supports sharing one Chromium browser instance across tests.
@@ -102,6 +103,113 @@ describe('my IITC plugin', () => {
 | `{ url: 'https://...' }` | Fetches an arbitrary URL and caches by SHA-256 hash |
 
 Cached builds live under `options.releaseOptions.cacheDir ?? process.env.IITC_E2E_CACHE_DIR ?? ~/.cache/iitc-plugin-e2e`. Pass `releaseOptions: { offline: true }` to strictly require cached builds with zero network access.
+
+## Testing Across Multiple IITC Versions
+
+Share a single `launchChromiumBrowser()` instance and combine `forEachIitcBuild()` with `forEachViewportMode()` to test your plugin across a full **IITC version × desktop/smartphone** matrix:
+
+### Static Version Matrix
+
+```ts
+import {
+  forEachIitcBuild,
+  forEachViewportMode,
+  launchChromiumBrowser,
+  launchIitc,
+  type IitcBuildSpec,
+} from 'iitc-plugin-e2e';
+
+const builds: readonly IitcBuildSpec[] = [
+  'release',
+  { version: '0.42.0' },
+  { archive: '2025-11-20_10-30' },
+  { file: './vendor/custom-iitc.user.js' },
+];
+
+const browser = await launchChromiumBrowser({ headless: true });
+try {
+  await forEachIitcBuild(builds, async (iitc) => {
+    await forEachViewportMode(async (mode) => {
+      const harness = await launchIitc({
+        browser,
+        mode,
+        iitc,
+        plugins: [{ file: './dist/my-plugin.user.js' }],
+      });
+      try {
+        expect(harness.getPageErrors()).toHaveLength(0);
+      } finally {
+        await harness.close();
+      }
+    });
+  });
+} finally {
+  await browser.close();
+}
+```
+
+### Dynamic Archive Discovery (Latest *N* Releases)
+
+Use `listReleaseArchives()` to automatically discover and test against the most recent archived IITC-CE releases:
+
+```ts
+import {
+  forEachIitcBuild,
+  launchChromiumBrowser,
+  launchIitc,
+  listReleaseArchives,
+} from 'iitc-plugin-e2e';
+
+const archives = await listReleaseArchives();
+const latestThree = archives.slice(0, 3).map((entry) => ({
+  archive: entry.timestamp,
+}));
+
+const browser = await launchChromiumBrowser({ headless: true });
+try {
+  await forEachIitcBuild(['release', ...latestThree], async (iitc) => {
+    const harness = await launchIitc({
+      browser,
+      iitc,
+      plugins: [{ file: './dist/my-plugin.user.js' }],
+    });
+    try {
+      expect(harness.getPageErrors()).toHaveLength(0);
+    } finally {
+      await harness.close();
+    }
+  });
+} finally {
+  await browser.close();
+}
+```
+
+## Detecting Deprecated IITC APIs
+
+Every injected script is tagged with a `//# sourceURL=` directive (`iitc-core.user.js`, `iitc-official-plugin:<name>.user.js`, or `iitc-plugin:<name>.user.js`). When any `console.warn` message matches `/deprecated/i`, the harness records the message, stack trace, timestamp, `source` (`'plugin' | 'iitc' | 'unknown'`), and `pluginName`.
+
+Use `harness.getDeprecationWarnings({ source: 'plugin' })` in CI to fail tests if your plugin calls a deprecated IITC-CE, Leaflet, or jQuery API while ignoring unrelated upstream warnings:
+
+```ts
+const harness = await launchIitc({
+  browser,
+  iitc: 'release',
+  plugins: [{ file: './dist/my-plugin.user.js', name: 'my-plugin' }],
+});
+
+try {
+  // Inspect all captured deprecation warnings (plugin + IITC core + unknown)
+  const allDeprecations = harness.getDeprecationWarnings();
+
+  // Fail CI if your plugin triggered any deprecation warning
+  const pluginDeprecations = harness.getDeprecationWarnings({
+    source: 'plugin',
+  });
+  expect(pluginDeprecations).toEqual([]);
+} finally {
+  await harness.close();
+}
+```
 
 ## Seeding & Overriding the Mock Intel Backend
 
