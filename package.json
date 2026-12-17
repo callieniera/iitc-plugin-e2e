@@ -4,22 +4,47 @@
   "description": "Playwright-based TypeScript library for end-to-end testing IITC plugins on desktop and smartphone browsers against official IITC-CE releases and a mocked Ingress Intel backend.",
   "type": "module",
   "license": "MIT",
+  "homepage": "https://github.com/callieniera/iitc-plugin-e2e#readme",
+  "bugs": {
+    "url": "https://github.com/callieniera/iitc-plugin-e2e/issues"
+  },
   "repository": {
     "type": "git",
     "url": "https://github.com/callieniera/iitc-plugin-e2e.git"
   },
+  "keywords": [
+    "iitc",
+    "iitc-ce",
+    "ingress",
+    "ingress-intel",
+    "plugin",
+    "e2e",
+    "playwright",
+    "testing",
+    "userscript",
+    "typescript"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
+      "bun": "./src/index.ts",
       "import": "./dist/index.js"
     }
   },
   "files": [
     "dist",
+    "src",
     "README.md"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
+    "prepare": "npm run build",
+    "prepublishOnly": "npm run build && npm run typecheck && npm run lint",
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
     "test": "bun test"
