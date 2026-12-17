@@ -304,12 +304,30 @@ export type PluginInput =
       readonly timing?: PluginTiming;
     };
 
+export interface BrowserDevicePreset {
+  readonly mode: ViewportMode;
+  readonly viewport: { readonly width: number; readonly height: number };
+  readonly userAgent: string;
+  readonly deviceScaleFactor: number;
+  readonly hasTouch: boolean;
+  readonly isMobile: boolean;
+}
+
+export interface ConsoleMessageEntry {
+  readonly type: string;
+  readonly text: string;
+  readonly timestamp: number;
+}
+
 export interface IitcLaunchOptions {
   readonly iitc?: IitcBuildSpec;
   readonly officialPlugins?: readonly string[];
   readonly plugins?: readonly PluginInput[];
+  readonly mode?: ViewportMode;
   readonly viewport?: ViewportMode;
   readonly customViewport?: { readonly width: number; readonly height: number };
+  readonly vpParam?: 'm' | 'f';
+  readonly androidStub?: boolean | Readonly<Record<string, unknown>>;
   readonly initialLocation?: {
     readonly lat: number;
     readonly lng: number;
@@ -317,23 +335,37 @@ export interface IitcLaunchOptions {
   };
   readonly intelMock?: IntelMockOptions | IntelMockController;
   readonly releaseOptions?: ReleaseResolverOptions;
+  readonly gmInitialValues?: Readonly<Record<string, unknown>>;
   readonly headless?: boolean;
+  readonly executablePath?: string;
   readonly browser?: Browser;
+  readonly blockExternalTiles?: boolean;
   readonly blockExternalRequests?: boolean;
+  readonly autoWait?: boolean;
+  readonly bootTimeoutMs?: number;
 }
 
 export interface IitcHarness {
   readonly page: Page;
   readonly context: BrowserContext;
   readonly intel: IntelMockController;
+  readonly intelMock: IntelMockController;
+  readonly mode: ViewportMode;
   readonly viewport: ViewportMode;
   readonly iitcBuild: ResolvedIitcBuild;
   readonly consoleErrors: readonly string[];
   readonly pageErrors: readonly Error[];
+  waitForIitcReady(timeoutMs?: number): Promise<void>;
   waitForBoot(timeoutMs?: number): Promise<void>;
+  waitForHook<T = unknown>(hookName: string, timeoutMs?: number): Promise<T>;
   waitForMapRefresh(timeoutMs?: number): Promise<void>;
-  selectPortal(guid: string): Promise<void>;
+  isSmartphone(): Promise<boolean>;
+  selectPortal(guid: string, timeoutMs?: number): Promise<void>;
+  setMapView(lat: number, lng: number, zoom?: number): Promise<void>;
   setView(lat: number, lng: number, zoom?: number): Promise<void>;
+  loadPlugin(plugin: PluginInput): Promise<void>;
   injectPlugin(plugin: PluginInput): Promise<void>;
+  getConsoleMessages(): readonly ConsoleMessageEntry[];
+  getPageErrors(): readonly Error[];
   close(): Promise<void>;
 }
