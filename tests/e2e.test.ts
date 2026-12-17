@@ -488,6 +488,35 @@ describe('Chromium E2E Harness', () => {
           cleanHarness.getDeprecationWarnings({ source: 'plugin' }),
         ).toEqual([]);
         expect(cleanHarness.getPageErrors()).toHaveLength(0);
+
+        // 3. After-boot plugin with parentheses in its name loaded via loadPlugin()
+        await cleanHarness.loadPlugin({
+          name: 'My Plugin (Beta)',
+          timing: 'after-boot',
+          setup: () => {
+            const w = window as unknown as {
+              L?: {
+                LineUtil?: {
+                  _flat?: (
+                    latlngs: readonly (readonly [number, number])[],
+                  ) => boolean;
+                };
+              };
+            };
+            w.L?.LineUtil?._flat?.([[22.2936, 114.1696]]);
+          },
+        });
+
+        const parenWarnings = cleanHarness.getDeprecationWarnings({
+          source: 'plugin',
+        });
+        expect(parenWarnings.length).toBeGreaterThanOrEqual(1);
+        const parenWarning = parenWarnings[0];
+        expect(parenWarning?.source).toBe('plugin');
+        expect(parenWarning?.pluginName).toBe('My Plugin (Beta)');
+        expect(parenWarning?.stack).toContain(
+          'iitc-plugin:My%20Plugin%20%28Beta%29.user.js',
+        );
       } finally {
         await cleanHarness.close();
       }

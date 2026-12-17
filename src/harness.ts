@@ -132,11 +132,15 @@ function normalizePluginTagName(rawName: string): string {
   return trimmed.length > 0 ? trimmed : 'plugin';
 }
 
+function encodeSourceUrlSegment(value: string): string {
+  return encodeURIComponent(value).replace(/\(/g, '%28').replace(/\)/g, '%29');
+}
+
 function formatPluginSourceUrl(
   prefix: 'iitc-plugin' | 'iitc-official-plugin',
   name: string,
 ): string {
-  return `${prefix}:${encodeURIComponent(name)}.user.js`;
+  return `${prefix}:${encodeSourceUrlSegment(name)}.user.js`;
 }
 
 function appendSourceUrl(code: string, sourceUrl: string): string {
@@ -158,6 +162,15 @@ function createDeprecationTrackerScript(): string {
   }
   window.__iitcE2eDeprecationTrackerInstalled = true;
   window.__iitcE2eDeprecations = [];
+
+  var pendingReports = [];
+  window.__iitcE2eFlushDeprecations = function () {
+    if (pendingReports.length === 0) {
+      return Promise.resolve();
+    }
+    var snapshot = pendingReports.slice();
+    return Promise.all(snapshot).then(function () {});
+  };
 
   var origWarn = console.warn;
   var pluginFrameRe = /iitc-plugin:([^\\s:()]+?)\\.user\\.js/;
@@ -220,9 +233,22 @@ function createDeprecationTrackerScript(): string {
       window.__iitcE2eDeprecations.push(record);
       if (typeof window.__iitcE2eReportDeprecation === 'function') {
         try {
-          window.__iitcE2eReportDeprecation(record);
+          var maybePromise = window.__iitcE2eReportDeprecation(record);
+          if (maybePromise && typeof maybePromise.then === 'function') {
+            var tracked = Promise.resolve(maybePromise)
+              .catch(function () {
+                // Ignore binding delivery errors during teardown
+              })
+              .then(function () {
+                var idx = pendingReports.indexOf(tracked);
+                if (idx !== -1) {
+                  pendingReports.splice(idx, 1);
+                }
+              });
+            pendingReports.push(tracked);
+          }
         } catch (_err) {
-          // Ignore binding delivery errors during teardown
+          // Ignore synchronous binding delivery errors during teardown
         }
       }
     }
@@ -710,6 +736,27 @@ export async function launchIitc(
       ),
     });
 
+    const flushPendingDeprecations = async (): Promise<void> => {
+      if (closing || activePage.isClosed()) {
+        return;
+      }
+      await activePage
+        .evaluate(async () => {
+          const w = window as unknown as {
+            __iitcE2eFlushDeprecations?: () => Promise<void>;
+          };
+          if (typeof w.__iitcE2eFlushDeprecations === 'function') {
+            await w.__iitcE2eFlushDeprecations();
+          }
+        })
+        .catch((err: unknown) => {
+          if (closing || isTeardownError(err)) {
+            return;
+          }
+          throw err;
+        });
+    };
+
     const waitForIitcReady = async (
       timeoutMs: number = DEFAULT_BOOT_TIMEOUT_MS,
     ): Promise<void> => {
@@ -721,6 +768,7 @@ export async function launchIitc(
         undefined,
         { timeout: timeoutMs },
       );
+      await flushPendingDeprecations();
     };
 
     const waitForHook = async <T = unknown>(
@@ -918,6 +966,7 @@ export async function launchIitc(
         },
         { portalGuid: guid, timeout: timeoutMs },
       );
+      await flushPendingDeprecations();
     };
 
     const setMapView = async (
@@ -956,6 +1005,7 @@ export async function launchIitc(
       const scriptContent = await resolvePluginCode(plugin, nextPluginIndex);
       nextPluginIndex += 1;
       await activePage.addScriptTag({ content: scriptContent });
+      await flushPendingDeprecations();
     };
 
     const getDeprecationWarnings = (
