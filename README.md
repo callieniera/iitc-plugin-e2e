@@ -6,9 +6,9 @@ Playwright-based TypeScript library for end-to-end testing [IITC-CE](https://iit
 
 - **Desktop & Smartphone Browsers**: Built-in `DESKTOP_PRESET` (`1280x800`) and `SMARTPHONE_PRESET` (`390x844`, touch + Android Mobile UA so `IITC.utils.isSmartphone()` is `true` natively), plus `forEachViewportMode()` for matrix testing.
 - **Official & Archived IITC-CE Builds**: Automatically fetches and disk-caches `'release'`, `{ archive: 'YYYY-MM-DD_HH-MM' }`, `{ version: '0.42.0' }`, `{ file: './local.user.js' }`, or `{ url }` — plus matching official built-in IITC plugins (`officialPlugins: ['bookmarks', 'draw-tools']`) and `forEachIitcBuild()`.
-- **Deprecation Warning Detection**: Captures `console.warn` deprecation messages with stack attribution (`'plugin' | 'iitc' | 'unknown'`) and `pluginName` via `harness.getDeprecationWarnings()`.
+- **Deprecation & Console Error Attribution**: Captures `console.warn` deprecation messages via `harness.getDeprecationWarnings()` and `console.error` / browser console errors via `harness.getConsoleErrors()` with source attribution (`'plugin' | 'iitc' | 'unknown'`) and `pluginName` (while keeping `harness.consoleErrors` backwards compatible).
 - **Greasemonkey / Tampermonkey Shims**: Injects `unsafeWindow`, `GM_info`, `GM_getValue`/`GM_setValue`/`GM_deleteValue`/`GM_listValues`, `GM_addStyle`, `GM_xmlhttpRequest`, and async `GM.*` APIs so unmodified `.user.js` plugins run as-is.
-- **Stateful Mock Intel Backend**: Intercepts `https://intel.ingress.com/` and `/r/*` RPCs (`getEntities`, `getPortalDetails`, `getPlexts`, `getGameScore`, `getRegionScoreDetails`, `redeemReward`) with exact upstream IITC-CE wire formats, route overrides, and request inspection.
+- **Stateful Mock Intel Backend**: Intercepts `https://intel.ingress.com/` and `/r/*` RPCs (`getEntities`, `getPortalDetails`, `getPlexts`, `getGameScore`, `getRegionScoreDetails`, `redeemReward`, `getArtifactPortals`, `getHasActiveSubscription`) with exact upstream IITC-CE wire formats, route overrides, and request inspection.
 - **Deterministic & Fast**: Stubs external map tiles with 1x1 transparent PNGs by default and supports sharing one Chromium browser instance across tests.
 
 ## Installation

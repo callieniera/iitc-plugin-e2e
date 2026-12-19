@@ -6,6 +6,7 @@ import {
   encodePlext,
   encodePortalDetails,
   encodePortalEntity,
+  encodePortalSummary,
   getMapZoomTileParams,
   latToTile,
   lngToTile,
@@ -156,18 +157,39 @@ function pointMatchesTile(
   return wrappedX === tile.x && clampedY === tile.y;
 }
 
+function lngSpanIntersectsBounds(
+  lngs: readonly number[],
+  west: number,
+  east: number,
+): boolean {
+  const minLng = Math.min(...lngs);
+  const maxLng = Math.max(...lngs);
+  if (maxLng - minLng <= 180) {
+    return maxLng >= west && minLng <= east;
+  }
+  const positiveLngs = lngs.filter((lng) => lng >= 0);
+  const negativeLngs = lngs.filter((lng) => lng < 0);
+  const eastHalfMatches =
+    positiveLngs.length > 0 &&
+    east >= Math.min(...positiveLngs) &&
+    west <= 180;
+  const westHalfMatches =
+    negativeLngs.length > 0 &&
+    west <= Math.max(...negativeLngs) &&
+    east >= -180;
+  return eastHalfMatches || westHalfMatches;
+}
+
 function bboxIntersectsTile(
   minLat: number,
   maxLat: number,
-  minLng: number,
-  maxLng: number,
+  lngs: readonly number[],
   bounds: TileBounds,
 ): boolean {
   return (
     maxLat >= bounds.south &&
     minLat <= bounds.north &&
-    maxLng >= bounds.west &&
-    minLng <= bounds.east
+    lngSpanIntersectsBounds(lngs, bounds.west, bounds.east)
   );
 }
 
@@ -190,9 +212,12 @@ function linkMatchesTile(
   }
   const minLat = Math.min(link.origin.lat, link.destination.lat);
   const maxLat = Math.max(link.origin.lat, link.destination.lat);
-  const minLng = Math.min(link.origin.lng, link.destination.lng);
-  const maxLng = Math.max(link.origin.lng, link.destination.lng);
-  return bboxIntersectsTile(minLat, maxLat, minLng, maxLng, bounds);
+  return bboxIntersectsTile(
+    minLat,
+    maxLat,
+    [link.origin.lng, link.destination.lng],
+    bounds,
+  );
 }
 
 function fieldMatchesTile(
@@ -211,8 +236,7 @@ function fieldMatchesTile(
   return bboxIntersectsTile(
     Math.min(...lats),
     Math.max(...lats),
-    Math.min(...lngs),
-    Math.max(...lngs),
+    lngs,
     bounds,
   );
 }
@@ -252,6 +276,7 @@ export function createIntelMock(
     ...options?.player,
   };
   let gameScore: GameScore = options?.gameScore ?? { ...DEFAULT_GAME_SCORE };
+  let hasActiveSubscription = options?.hasActiveSubscription ?? false;
   const regionScore: RegionScoreDetails = {
     ...DEFAULT_REGION_SCORE,
     ...options?.regionScore,
@@ -414,6 +439,27 @@ export function createIntelMock(
     };
   }
 
+  function handleGetArtifactPortals(): IntelApiResponse {
+    // IITC's `window.artifact.processResult` iterates `for (var guid in portals)`
+    const result: Record<string, ReturnType<typeof encodePortalSummary>> = {};
+    for (const portal of portals.values()) {
+      if (portal.artifactBrief != null) {
+        result[portal.guid] = encodePortalSummary(portal);
+      }
+    }
+    return {
+      status: 200,
+      body: { result },
+    };
+  }
+
+  function handleGetHasActiveSubscription(): IntelApiResponse {
+    return {
+      status: 200,
+      body: { result: hasActiveSubscription },
+    };
+  }
+
   return {
     addPortal(portal: PortalFixture): void {
       portals.set(portal.guid, portal);
@@ -433,6 +479,10 @@ export function createIntelMock(
 
     setGameScore(score: GameScore): void {
       gameScore = { ...score };
+    },
+
+    setHasActiveSubscription(active: boolean): void {
+      hasActiveSubscription = active;
     },
 
     setPlayer(update: Partial<PlayerInfo>): void {
@@ -488,6 +538,17 @@ export function createIntelMock(
       const override = overrides.get(endpoint);
       if (override) {
         const result = await override(body, logEntry);
+        if (
+          isRecord(result) &&
+          typeof result.status === 'number' &&
+          Number.isInteger(result.status) &&
+          result.status >= 100 &&
+          result.status <= 599 &&
+          'body' in result &&
+          Object.keys(result).length === 2
+        ) {
+          return { status: result.status, body: result.body };
+        }
         return { status: 200, body: result };
       }
 
@@ -504,6 +565,10 @@ export function createIntelMock(
           return handleGetRegionScoreDetails();
         case 'redeemReward':
           return handleRedeemReward();
+        case 'getArtifactPortals':
+          return handleGetArtifactPortals();
+        case 'getHasActiveSubscription':
+          return handleGetHasActiveSubscription();
         default:
           return {
             status: 404,

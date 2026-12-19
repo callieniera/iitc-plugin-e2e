@@ -446,4 +446,157 @@ describe('intel-mock', () => {
     mock.clearRequests();
     expect(mock.getRequests()).toHaveLength(0);
   });
+
+  test('createIntelMock provides default /r/getArtifactPortals handler populated from seeded portals and allows override', async () => {
+    const mock = createIntelMock({
+      portals: [
+        {
+          guid: 'regular.16',
+          title: 'Regular Portal',
+          lat: 22.3,
+          lng: 114.17,
+          team: 'ENLIGHTENED',
+          level: 8,
+        },
+        {
+          guid: 'shard.16',
+          title: 'Shard Portal',
+          lat: 22.31,
+          lng: 114.18,
+          team: 'RESISTANCE',
+          level: 7,
+          artifactBrief: { fragment: [['jarvis']] },
+        },
+      ],
+    });
+
+    const defaultRes = await mock.handleApiRequest('/r/getArtifactPortals', {});
+    expect(defaultRes.status).toBe(200);
+    const resultMap = (defaultRes.body as { result: Record<string, unknown[]> })
+      .result;
+    expect(Object.keys(resultMap)).toEqual(['shard.16']);
+    expect(resultMap['shard.16']).toHaveLength(14);
+    expect(resultMap['shard.16']?.[8]).toBe('Shard Portal');
+
+    mock.overrideRoute('getArtifactPortals', () => ({
+      result: { 'artifact-1.16': ['p', 'N'] },
+    }));
+    const overriddenRes = await mock.handleApiRequest(
+      '/r/getArtifactPortals',
+      {},
+    );
+    expect(overriddenRes.status).toBe(200);
+    expect(overriddenRes.body).toEqual({
+      result: { 'artifact-1.16': ['p', 'N'] },
+    });
+  });
+
+  test('antimeridian-crossing links and fields do not match unrelated tiles like London', async () => {
+    const mock = createIntelMock({
+      links: [
+        {
+          guid: 'dateline-link.9',
+          team: 'ENLIGHTENED',
+          origin: { guid: 'fiji-west.16', lat: 10, lng: 179.9 },
+          destination: { guid: 'fiji-east.16', lat: 10, lng: -179.9 },
+        },
+      ],
+      fields: [
+        {
+          guid: 'dateline-field.b',
+          team: 'RESISTANCE',
+          vertices: [
+            { guid: 'v1.16', lat: 10, lng: 179.9 },
+            { guid: 'v2.16', lat: 10, lng: -179.9 },
+            { guid: 'v3.16', lat: 10.1, lng: 179.95 },
+          ],
+        },
+      ],
+    });
+
+    const londonTile = latLngToTileKey(10, 0, 12);
+    const londonRes = await mock.handleApiRequest('/r/getEntities', {
+      tileKeys: [londonTile],
+    });
+    const londonEntities =
+      (
+        londonRes.body as {
+          result: { map: Record<string, { gameEntities: unknown[] }> };
+        }
+      ).result.map[londonTile]?.gameEntities ?? [];
+    expect(londonEntities).toHaveLength(0);
+
+    const datelineTile = latLngToTileKey(10, 179.95, 12);
+    const datelineRes = await mock.handleApiRequest('/r/getEntities', {
+      tileKeys: [datelineTile],
+    });
+    const datelineEntities =
+      (
+        datelineRes.body as {
+          result: { map: Record<string, { gameEntities: Array<[string, ...unknown[]]> }> };
+        }
+      ).result.map[datelineTile]?.gameEntities ?? [];
+    expect(datelineEntities.map((e) => e[0]).sort()).toEqual([
+      'dateline-field.b',
+      'dateline-link.9',
+    ]);
+  });
+
+  test('overrideRoute honors explicit { status, body } responses while staying backwards compatible', async () => {
+    const mock = createIntelMock();
+
+    mock.overrideRoute('getGameScore', () => ({
+      status: 503,
+      body: { error: 'UNAVAILABLE' },
+    }));
+    const customStatusRes = await mock.handleApiRequest('/r/getGameScore', {});
+    expect(customStatusRes).toEqual({
+      status: 503,
+      body: { error: 'UNAVAILABLE' },
+    });
+
+    mock.overrideRoute('getGameScore', () => ({ error: 'RETRY' }));
+    const plainBodyRes = await mock.handleApiRequest('/r/getGameScore', {});
+    expect(plainBodyRes).toEqual({
+      status: 200,
+      body: { error: 'RETRY' },
+    });
+  });
+
+  test('createIntelMock provides default /r/getHasActiveSubscription handler, config option, setter, and override', async () => {
+    const defaultMock = createIntelMock();
+
+    const defaultRes = await defaultMock.handleApiRequest(
+      '/r/getHasActiveSubscription',
+      {},
+    );
+    expect(defaultRes.status).toBe(200);
+    expect(defaultRes.body).toEqual({ result: false });
+
+    const subscribedMock = createIntelMock({ hasActiveSubscription: true });
+    const subscribedRes = await subscribedMock.handleApiRequest(
+      '/r/getHasActiveSubscription',
+      {},
+    );
+    expect(subscribedRes.status).toBe(200);
+    expect(subscribedRes.body).toEqual({ result: true });
+
+    subscribedMock.setHasActiveSubscription(false);
+    const updatedRes = await subscribedMock.handleApiRequest(
+      '/r/getHasActiveSubscription',
+      {},
+    );
+    expect(updatedRes.status).toBe(200);
+    expect(updatedRes.body).toEqual({ result: false });
+
+    subscribedMock.overrideRoute('getHasActiveSubscription', () => ({
+      result: true,
+    }));
+    const overriddenRes = await subscribedMock.handleApiRequest(
+      '/r/getHasActiveSubscription',
+      {},
+    );
+    expect(overriddenRes.status).toBe(200);
+    expect(overriddenRes.body).toEqual({ result: true });
+  });
 });

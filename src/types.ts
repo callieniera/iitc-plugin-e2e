@@ -245,6 +245,7 @@ export interface IntelMockOptions {
   readonly gameScore?: GameScore;
   readonly regionScore?: Partial<RegionScoreDetails>;
   readonly redeemResponse?: RedeemRewardResponse;
+  readonly hasActiveSubscription?: boolean;
   readonly currentVersion?: string;
   readonly zoomToLevel?: readonly number[];
   readonly tilesPerEdge?: readonly number[];
@@ -257,15 +258,15 @@ export interface IntelApiRequestLog {
   readonly timestamp: number;
 }
 
-export type IntelRouteOverride = (
-  body: unknown,
-  request: IntelApiRequestLog,
-) => unknown | Promise<unknown>;
-
 export interface IntelApiResponse {
   readonly status: number;
   readonly body: unknown;
 }
+
+export type IntelRouteOverride = (
+  body: unknown,
+  request: IntelApiRequestLog,
+) => IntelApiResponse | unknown | Promise<IntelApiResponse | unknown>;
 
 export interface IntelMockController {
   addPortal(portal: PortalFixture): void;
@@ -273,6 +274,7 @@ export interface IntelMockController {
   addField(field: FieldFixture): void;
   addPlext(plext: PlextFixture): void;
   setGameScore(score: GameScore): void;
+  setHasActiveSubscription(active: boolean): void;
   setPlayer(player: Partial<PlayerInfo>): void;
   getPlayer(): PlayerInfo;
   getHtmlShell(options?: IntelHtmlShellOptions): string;
@@ -337,6 +339,21 @@ export interface DeprecationWarningFilter {
   readonly source?: DeprecationSource | 'all';
 }
 
+export type ConsoleSource = DeprecationSource;
+
+export interface ConsoleErrorEntry {
+  readonly message: string;
+  readonly stack?: string;
+  readonly source: ConsoleSource;
+  readonly pluginName?: string;
+  readonly location?: string;
+  readonly timestamp: number;
+}
+
+export interface ConsoleErrorFilter {
+  readonly source?: ConsoleSource | 'all';
+}
+
 export interface IitcLaunchOptions {
   readonly iitc?: IitcBuildSpec;
   readonly officialPlugins?: readonly string[];
@@ -384,6 +401,7 @@ export interface IitcHarness {
   loadPlugin(plugin: PluginInput): Promise<void>;
   injectPlugin(plugin: PluginInput): Promise<void>;
   getConsoleMessages(): readonly ConsoleMessageEntry[];
+  getConsoleErrors(filter?: ConsoleErrorFilter): readonly ConsoleErrorEntry[];
   getPageErrors(): readonly Error[];
   getDeprecationWarnings(
     filter?: DeprecationWarningFilter,

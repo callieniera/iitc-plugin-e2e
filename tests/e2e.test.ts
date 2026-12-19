@@ -523,4 +523,339 @@ describe('Chromium E2E Harness', () => {
     },
     45_000,
   );
+
+  test(
+    'desktop boot produces zero consoleErrors when /r/getArtifactPortals is mocked',
+    async () => {
+      const harness = await launchIitc({
+        browser: sharedBrowser,
+        mode: 'desktop',
+        iitc: 'release',
+        releaseOptions: { cacheDir: E2E_CACHE_DIR },
+        initialLocation: { lat: 22.2936, lng: 114.1696, zoom: 16 },
+      });
+
+      try {
+        // Wait for initial map refresh so /r/getArtifactPortals has fired
+        await harness.waitForMapRefresh();
+        expect(harness.consoleErrors).toEqual([]);
+        expect(harness.getConsoleErrors()).toEqual([]);
+      } finally {
+        await harness.close();
+      }
+    },
+    30_000,
+  );
+
+  test(
+    'attributes JS console.error calls and browser-generated 404 errors without duplicates',
+    async () => {
+      const harness = await launchIitc({
+        browser: sharedBrowser,
+        mode: 'desktop',
+        iitc: 'release',
+        releaseOptions: { cacheDir: E2E_CACHE_DIR },
+        initialLocation: { lat: 22.2936, lng: 114.1696, zoom: 16 },
+        plugins: [
+          {
+            name: 'error-emitter-plugin',
+            setup: () => {
+              console.error('plugin boom');
+            },
+          },
+        ],
+      });
+
+      try {
+        // Trigger a browser-generated 404 error without calling JS console.error
+        await harness.page.evaluate(async () => {
+          await fetch('/r/doesNotExistForConsoleErrorTest', { method: 'POST' });
+        });
+        await harness.page.waitForTimeout(100);
+
+        const pluginErrors = harness.getConsoleErrors({ source: 'plugin' });
+        expect(pluginErrors.length).toBe(1);
+        expect(pluginErrors[0]?.source).toBe('plugin');
+        expect(pluginErrors[0]?.pluginName).toBe('error-emitter-plugin');
+        expect(pluginErrors[0]?.message).toContain('plugin boom');
+        expect(pluginErrors[0]?.stack).toContain(
+          'iitc-plugin:error-emitter-plugin.user.js',
+        );
+        expect(pluginErrors[0]?.timestamp).toBeGreaterThan(0);
+
+        const unknownErrors = harness.getConsoleErrors({ source: 'unknown' });
+        expect(
+          unknownErrors.some((e) => e.message.includes('404 (Not Found)')),
+        ).toBe(true);
+
+        const allErrors = harness.getConsoleErrors();
+        // Backwards compatible consoleErrors array length must match attributed entries (no duplicates)
+        expect(allErrors.length).toBe(harness.consoleErrors.length);
+        expect(allErrors.filter((e) => e.message.includes('plugin boom'))).toHaveLength(1);
+      } finally {
+        await harness.close();
+      }
+    },
+    30_000,
+  );
+
+  test(
+    'preserves rapid back-to-back distinct JS, object-arg, unknown, and browser 404 errors without mis-pairing',
+    async () => {
+      const harness = await launchIitc({
+        browser: sharedBrowser,
+        mode: 'desktop',
+        iitc: 'release',
+        releaseOptions: { cacheDir: E2E_CACHE_DIR },
+        initialLocation: { lat: 22.2936, lng: 114.1696, zoom: 16 },
+        plugins: [
+          {
+            name: 'rapid-error-plugin',
+            setup: () => {
+              console.error('plugin obj err', { code: 42 });
+              console.error('plugin str err');
+            },
+          },
+        ],
+      });
+
+      try {
+        await harness.page.evaluate(async () => {
+          console.error('eval unknown err');
+          await fetch('/r/doesNotExistRapidTest', { method: 'POST' });
+        });
+        await harness.page.waitForTimeout(100);
+
+        const pluginErrors = harness.getConsoleErrors({ source: 'plugin' });
+        expect(pluginErrors).toHaveLength(2);
+        expect(
+          pluginErrors.some(
+            (e) =>
+              e.pluginName === 'rapid-error-plugin' &&
+              e.message.includes('plugin obj err') &&
+              e.message.includes('"code":42'),
+          ),
+        ).toBe(true);
+        expect(
+          pluginErrors.some(
+            (e) =>
+              e.pluginName === 'rapid-error-plugin' &&
+              e.message === 'plugin str err',
+          ),
+        ).toBe(true);
+
+        const unknownErrors = harness.getConsoleErrors({ source: 'unknown' });
+        expect(
+          unknownErrors.some((e) => e.message === 'eval unknown err'),
+        ).toBe(true);
+        expect(
+          unknownErrors.some((e) => e.message.includes('404 (Not Found)')),
+        ).toBe(true);
+
+        const allErrors = harness.getConsoleErrors();
+        expect(allErrors.length).toBe(4);
+        expect(harness.consoleErrors.length).toBe(4);
+      } finally {
+        await harness.close();
+      }
+    },
+    30_000,
+  );
+
+  test(
+    'deduplicates Error instances and arrays in getConsoleErrors()',
+    async () => {
+      const harness = await launchIitc({
+        browser: sharedBrowser,
+        mode: 'desktop',
+        iitc: 'release',
+        releaseOptions: { cacheDir: E2E_CACHE_DIR },
+        initialLocation: { lat: 22.2936, lng: 114.1696, zoom: 16 },
+        plugins: [
+          {
+            name: 'err-array-plugin',
+            setup: () => {
+              console.error(new Error('bare boom'));
+              console.error('failed:', new Error('prefixed boom'));
+              console.error([1, 2, 3]);
+              console.error('items:', [4, 5, 6]);
+            },
+          },
+        ],
+      });
+
+      try {
+        await harness.page.waitForTimeout(100);
+        const pluginErrors = harness.getConsoleErrors({ source: 'plugin' });
+        expect(pluginErrors).toHaveLength(4);
+        expect(harness.getConsoleErrors()).toHaveLength(
+          harness.consoleErrors.length,
+        );
+      } finally {
+        await harness.close();
+      }
+    },
+    30_000,
+  );
+
+  test(
+    'androidStub preserves custom function overrides and autoWait:false runs after-boot plugins on waitForIitcReady()',
+    async () => {
+      const harness = await launchIitc({
+        browser: sharedBrowser,
+        mode: 'smartphone',
+        iitc: 'release',
+        releaseOptions: { cacheDir: E2E_CACHE_DIR },
+        initialLocation: { lat: 22.2936, lng: 114.1696, zoom: 16 },
+        autoWait: false,
+        androidStub: {
+          getVersionName: () => '9.9.9-custom',
+          customFlag: 'enabled',
+        },
+        plugins: [
+          {
+            name: 'deferred-after-boot',
+            timing: 'after-boot',
+            setup: () => {
+              (
+                window as unknown as { __deferredAfterBootRan?: boolean }
+              ).__deferredAfterBootRan = true;
+            },
+          },
+        ],
+      });
+
+      try {
+        await harness.waitForIitcReady();
+        // Calling waitForIitcReady() a second time must not re-inject after-boot plugins
+        await harness.waitForIitcReady();
+
+        const state = await harness.page.evaluate(() => {
+          const w = window as unknown as {
+            android?: {
+              getVersionName?: () => string;
+              getVersionCode?: () => number;
+              customFlag?: string;
+            };
+            __deferredAfterBootRan?: boolean;
+          };
+          return {
+            versionName: w.android?.getVersionName?.(),
+            versionCode: w.android?.getVersionCode?.(),
+            customFlag: w.android?.customFlag,
+            deferredRan: Boolean(w.__deferredAfterBootRan),
+          };
+        });
+
+        expect(state.versionName).toBe('9.9.9-custom');
+        expect(state.versionCode).toBe(4302);
+        expect(state.customFlag).toBe('enabled');
+        expect(state.deferredRan).toBe(true);
+      } finally {
+        await harness.close();
+      }
+    },
+    30_000,
+  );
+
+  test(
+    'GM_getValue isolates mutations and GM_xmlhttpRequest honors responseType=json and abort()',
+    async () => {
+      const harness = await launchIitc({
+        browser: sharedBrowser,
+        mode: 'desktop',
+        iitc: 'release',
+        releaseOptions: { cacheDir: E2E_CACHE_DIR },
+        initialLocation: { lat: 22.2936, lng: 114.1696, zoom: 16 },
+        gmInitialValues: { nested: { items: [1, 2] } },
+      });
+
+      try {
+        const result = await harness.page.evaluate(async () => {
+          const w = window as unknown as {
+            GM_getValue: (k: string, d?: unknown) => unknown;
+            GM_setValue: (k: string, v: unknown) => void;
+            GM_xmlhttpRequest: (opts: Record<string, unknown>) => {
+              abort: () => void;
+            };
+          };
+
+          const first = w.GM_getValue('nested') as { items: number[] };
+          first.items.push(999);
+          const second = w.GM_getValue('nested') as { items: number[] };
+
+          const jsonResult = await new Promise<{
+            response: unknown;
+            responseText: string;
+          }>((resolve) => {
+            w.GM_xmlhttpRequest({
+              method: 'POST',
+              url: '/r/getGameScore',
+              responseType: 'json',
+              onload: (res: { response: unknown; responseText: string }) =>
+                resolve(res),
+            });
+          });
+
+          const abortEvents: string[] = [];
+          await new Promise<void>((resolve) => {
+            const req = w.GM_xmlhttpRequest({
+              method: 'POST',
+              url: '/r/getGameScore',
+              onabort: () => abortEvents.push('abort'),
+              onerror: () => abortEvents.push('error'),
+              onloadend: () => {
+                abortEvents.push('loadend');
+                resolve();
+              },
+            });
+            req.abort();
+          });
+
+          return {
+            itemsAfterMutation: second.items,
+            jsonResponse: jsonResult.response,
+            abortEvents,
+          };
+        });
+
+        expect(result.itemsAfterMutation).toEqual([1, 2]);
+        expect(result.jsonResponse).toEqual({
+          result: ['520000000', '480000000'],
+        });
+        expect(result.abortEvents).toEqual(['abort', 'loadend']);
+      } finally {
+        await harness.close();
+      }
+    },
+    30_000,
+  );
+
+  test(
+    'blockExternalTiles and blockExternalRequests operate independently',
+    async () => {
+      const harness = await launchIitc({
+        browser: sharedBrowser,
+        mode: 'desktop',
+        iitc: 'release',
+        releaseOptions: { cacheDir: E2E_CACHE_DIR },
+        initialLocation: { lat: 22.2936, lng: 114.1696, zoom: 16 },
+        blockExternalTiles: true,
+        blockExternalRequests: false,
+      });
+
+      try {
+        // External tile image must still be stubbed with 1x1 transparent PNG (200)
+        const tileRes = await harness.page.evaluate(async () => {
+          const r = await fetch('https://tile.openstreetmap.org/1/0/0.png');
+          return { status: r.status, type: r.headers.get('content-type') };
+        });
+        expect(tileRes.status).toBe(200);
+        expect(tileRes.type).toContain('image/png');
+      } finally {
+        await harness.close();
+      }
+    },
+    30_000,
+  );
 });
