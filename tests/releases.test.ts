@@ -334,4 +334,85 @@ describe('releases', () => {
     );
     expect(archivePlugin.code).toBe(drawToolsCode);
   });
+
+  test('concurrent resolveIitcBuild calls in the same millisecond do not collide on temp files', async () => {
+    const releaseCode = makeUserscript('0.43.2.20260301.100000');
+    const mock = createMockFetch({
+      [`${baseUrl}/release/total-conversion-build.user.js`]: releaseCode,
+    });
+
+    // Pin Date.now() so concurrent writes strictly land in the same millisecond
+    const originalNow = Date.now;
+    Date.now = () => 1_700_000_000_000;
+    try {
+      const results = await Promise.all(
+        Array.from({ length: 15 }, () =>
+          resolveIitcBuild('release', {
+            baseUrl,
+            cacheDir,
+            fetch: mock.fetch,
+          }),
+        ),
+      );
+      expect(results).toHaveLength(15);
+      for (const result of results) {
+        expect(result.code).toBe(releaseCode);
+      }
+    } finally {
+      Date.now = originalNow;
+    }
+
+    const entries = await fs.readdir(path.join(cacheDir, 'release'));
+    expect(entries).toEqual(['total-conversion-build.user.js']);
+  });
+
+  test('concurrent resolveIitcBuild({ version }) calls merge version-index.json without lost updates', async () => {
+    const mock = createMockFetch({
+      [`${baseUrl}/release/total-conversion-build.user.js`]:
+        makeUserscript('0.43.2.20260301.100000'),
+      [`${baseUrl}/release_archive/`]: `
+        <a href="2025-02-01_18-00/">2025-02-01_18-00/</a>
+        <a href="2024-08-10_09-15/">2024-08-10_09-15/</a>
+      `,
+      [`${baseUrl}/release_archive/2025-02-01_18-00/`]:
+        '<a href="release-0.42.0.zip">release-0.42.0.zip</a>',
+      [`${baseUrl}/release_archive/2025-02-01_18-00/total-conversion-build.user.js`]:
+        makeUserscript('0.42.0'),
+      [`${baseUrl}/release_archive/2024-08-10_09-15/`]:
+        '<a href="release-0.41.0.zip">release-0.41.0.zip</a>',
+      [`${baseUrl}/release_archive/2024-08-10_09-15/total-conversion-build.user.js`]:
+        makeUserscript('0.41.0'),
+    });
+
+    const [v042, v041] = await Promise.all([
+      resolveIitcBuild({ version: '0.42.0' }, { baseUrl, cacheDir, fetch: mock.fetch }),
+      resolveIitcBuild({ version: '0.41.0' }, { baseUrl, cacheDir, fetch: mock.fetch }),
+    ]);
+
+    expect(v042.version).toBe('0.42.0');
+    expect(v041.version).toBe('0.41.0');
+
+    const index = JSON.parse(
+      await fs.readFile(path.join(cacheDir, 'version-index.json'), 'utf8'),
+    ) as Record<string, unknown>;
+    expect(index['0.42.0']).toBeDefined();
+    expect(index['0.41.0']).toBeDefined();
+  });
+
+  test('resolveIitcBuild({ version }) ignores Object.prototype property names', async () => {
+    const mock = createMockFetch({
+      [`${baseUrl}/release/total-conversion-build.user.js`]:
+        makeUserscript('0.43.2'),
+      [`${baseUrl}/release_archive/`]: '',
+    });
+
+    for (const protoKey of ['toString', 'constructor', 'valueOf', 'hasOwnProperty']) {
+      await expect(
+        resolveIitcBuild(
+          { version: protoKey },
+          { baseUrl, cacheDir, fetch: mock.fetch },
+        ),
+      ).rejects.toThrow(/was not found/);
+    }
+  });
 });

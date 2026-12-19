@@ -85,12 +85,32 @@ export function createGmShimScript(options?: GmShimOptions): string {
   };
   window.GM_info = gmInfo;
 
+  function cloneValue(value) {
+    if (value === null || value === undefined || typeof value !== 'object') {
+      return value;
+    }
+    if (typeof structuredClone === 'function') {
+      try {
+        return structuredClone(value);
+      } catch (_err) {
+        // Fall through to JSON clone for non-cloneable values
+      }
+    }
+    try {
+      return JSON.parse(JSON.stringify(value));
+    } catch (_err) {
+      return value;
+    }
+  }
+
   function GM_getValue(key, defaultValue) {
-    return Object.prototype.hasOwnProperty.call(store, key) ? store[key] : defaultValue;
+    return Object.prototype.hasOwnProperty.call(store, key)
+      ? cloneValue(store[key])
+      : cloneValue(defaultValue);
   }
 
   function GM_setValue(key, value) {
-    store[key] = value;
+    store[key] = cloneValue(value);
   }
 
   function GM_deleteValue(key) {
@@ -115,6 +135,7 @@ export function createGmShimScript(options?: GmShimOptions): string {
   function GM_xmlhttpRequest(details) {
     var opts = details || {};
     var controller = typeof AbortController === 'function' ? new AbortController() : null;
+    var aborted = false;
     var method = opts.method ? String(opts.method).toUpperCase() : 'GET';
     var fetchInit = {
       method: method,
@@ -133,13 +154,21 @@ export function createGmShimScript(options?: GmShimOptions): string {
           response.headers.forEach(function (val, key) {
             headersText += key + ': ' + val + '\\r\\n';
           });
+          var parsedResponse = text;
+          if (opts.responseType === 'json') {
+            try {
+              parsedResponse = JSON.parse(text);
+            } catch (_err) {
+              parsedResponse = null;
+            }
+          }
           var result = {
             readyState: 4,
             status: response.status,
             statusText: response.statusText,
             responseHeaders: headersText,
             responseText: text,
-            response: text,
+            response: parsedResponse,
             finalUrl: response.url || String(opts.url || ''),
             context: opts.context,
           };
@@ -156,18 +185,27 @@ export function createGmShimScript(options?: GmShimOptions): string {
         });
       })
       .catch(function (err) {
+        var isAbort = aborted || Boolean(err && err.name === 'AbortError');
         var errorResult = {
           readyState: 4,
           status: 0,
-          statusText: err && err.message ? String(err.message) : 'Network error',
+          statusText: isAbort
+            ? 'Aborted'
+            : err && err.message
+              ? String(err.message)
+              : 'Network error',
           responseHeaders: '',
           responseText: '',
-          response: '',
+          response: opts.responseType === 'json' ? null : '',
           finalUrl: String(opts.url || ''),
           context: opts.context,
           error: err,
         };
-        if (typeof opts.onerror === 'function') {
+        if (isAbort) {
+          if (typeof opts.onabort === 'function') {
+            opts.onabort(errorResult);
+          }
+        } else if (typeof opts.onerror === 'function') {
           opts.onerror(errorResult);
         }
         if (typeof opts.onloadend === 'function') {
@@ -178,6 +216,7 @@ export function createGmShimScript(options?: GmShimOptions): string {
 
     return {
       abort: function () {
+        aborted = true;
         if (controller) {
           controller.abort();
         }

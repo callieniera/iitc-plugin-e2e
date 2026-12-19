@@ -12,7 +12,10 @@ import { createIntelMock } from './intel-mock.js';
 import { resolveIitcBuild, resolveOfficialPlugin } from './releases.js';
 import type {
   BrowserDevicePreset,
+  ConsoleErrorEntry,
+  ConsoleErrorFilter,
   ConsoleMessageEntry,
+  ConsoleSource,
   DeprecationSource,
   DeprecationWarning,
   DeprecationWarningFilter,
@@ -155,6 +158,62 @@ function appendSourceUrl(code: string, sourceUrl: string): string {
   return output;
 }
 
+const PLUGIN_FRAME_RE = /iitc-plugin:([^\s:()]+?)\.user\.js/;
+
+function classifyConsoleLocation(location: string): {
+  readonly source: ConsoleSource;
+  readonly pluginName?: string;
+} {
+  const pluginMatch = PLUGIN_FRAME_RE.exec(location);
+  if (pluginMatch?.[1]) {
+    let decoded = pluginMatch[1];
+    try {
+      decoded = decodeURIComponent(pluginMatch[1]);
+    } catch {
+      // Keep raw match if URI decoding fails
+    }
+    return { source: 'plugin', pluginName: decoded };
+  }
+  if (
+    location.includes('iitc-core.user.js') ||
+    location.includes('iitc-official-plugin:')
+  ) {
+    return { source: 'iitc' };
+  }
+  return { source: 'unknown' };
+}
+
+function parseConsoleErrorEntry(raw: unknown): ConsoleErrorEntry | null {
+  if (typeof raw !== 'object' || raw === null) {
+    return null;
+  }
+  const obj = raw as Record<string, unknown>;
+  if (
+    typeof obj.message !== 'string' ||
+    !isDeprecationSource(obj.source) ||
+    typeof obj.timestamp !== 'number'
+  ) {
+    return null;
+  }
+  const stack = typeof obj.stack === 'string' ? obj.stack : undefined;
+  const pluginName =
+    typeof obj.pluginName === 'string' && obj.pluginName.length > 0
+      ? obj.pluginName
+      : undefined;
+  const location =
+    typeof obj.location === 'string' && obj.location.length > 0
+      ? obj.location
+      : undefined;
+  return {
+    message: obj.message,
+    source: obj.source,
+    ...(stack !== undefined ? { stack } : {}),
+    ...(pluginName !== undefined ? { pluginName } : {}),
+    ...(location !== undefined ? { location } : {}),
+    timestamp: obj.timestamp,
+  };
+}
+
 function createDeprecationTrackerScript(): string {
   return `(function () {
   if (window.__iitcE2eDeprecationTrackerInstalled) {
@@ -162,6 +221,7 @@ function createDeprecationTrackerScript(): string {
   }
   window.__iitcE2eDeprecationTrackerInstalled = true;
   window.__iitcE2eDeprecations = [];
+  window.__iitcE2eConsoleErrors = [];
 
   var pendingReports = [];
   window.__iitcE2eFlushDeprecations = function () {
@@ -173,6 +233,7 @@ function createDeprecationTrackerScript(): string {
   };
 
   var origWarn = console.warn;
+  var origError = console.error;
   var pluginFrameRe = /iitc-plugin:([^\\s:()]+?)\\.user\\.js/;
 
   function formatArg(arg) {
@@ -190,6 +251,14 @@ function createDeprecationTrackerScript(): string {
     } catch (_err) {
       return String(arg);
     }
+  }
+
+  function formatArgs(args) {
+    var parts = [];
+    for (var i = 0; i < args.length; i += 1) {
+      parts.push(formatArg(args[i]));
+    }
+    return parts.join(' ');
   }
 
   function classifyStack(stack) {
@@ -212,12 +281,24 @@ function createDeprecationTrackerScript(): string {
     return { source: 'unknown' };
   }
 
-  console.warn = function () {
-    var parts = [];
-    for (var i = 0; i < arguments.length; i += 1) {
-      parts.push(formatArg(arguments[i]));
+  function trackBinding(maybePromise) {
+    if (maybePromise && typeof maybePromise.then === 'function') {
+      var tracked = Promise.resolve(maybePromise)
+        .catch(function () {
+          // Ignore binding delivery errors during teardown
+        })
+        .then(function () {
+          var idx = pendingReports.indexOf(tracked);
+          if (idx !== -1) {
+            pendingReports.splice(idx, 1);
+          }
+        });
+      pendingReports.push(tracked);
     }
-    var message = parts.join(' ');
+  }
+
+  console.warn = function () {
+    var message = formatArgs(arguments);
     if (/deprecated/i.test(message)) {
       var stack = new Error().stack || '';
       var classified = classifyStack(stack);
@@ -233,26 +314,59 @@ function createDeprecationTrackerScript(): string {
       window.__iitcE2eDeprecations.push(record);
       if (typeof window.__iitcE2eReportDeprecation === 'function') {
         try {
-          var maybePromise = window.__iitcE2eReportDeprecation(record);
-          if (maybePromise && typeof maybePromise.then === 'function') {
-            var tracked = Promise.resolve(maybePromise)
-              .catch(function () {
-                // Ignore binding delivery errors during teardown
-              })
-              .then(function () {
-                var idx = pendingReports.indexOf(tracked);
-                if (idx !== -1) {
-                  pendingReports.splice(idx, 1);
-                }
-              });
-            pendingReports.push(tracked);
-          }
+          trackBinding(window.__iitcE2eReportDeprecation(record));
         } catch (_err) {
           // Ignore synchronous binding delivery errors during teardown
         }
       }
     }
     return origWarn.apply(console, arguments);
+  };
+
+  console.error = function () {
+    var message = formatArgs(arguments);
+    var hasObjectArg = false;
+    var hasErrorArg = false;
+    for (var i = 0; i < arguments.length; i += 1) {
+      if (arguments[i] instanceof Error) {
+        hasObjectArg = true;
+        hasErrorArg = true;
+      } else if (arguments[i] !== null && typeof arguments[i] === 'object') {
+        hasObjectArg = true;
+      }
+    }
+    var stringPrefix = typeof arguments[0] === 'string' ? arguments[0] : '';
+    var stack = new Error().stack || '';
+    var classified = classifyStack(stack);
+    var record = {
+      message: message,
+      stack: stack,
+      source: classified.source,
+      timestamp: Date.now(),
+    };
+    if (classified.pluginName) {
+      record.pluginName = classified.pluginName;
+    }
+    window.__iitcE2eConsoleErrors.push(record);
+    if (typeof window.__iitcE2eReportConsoleError === 'function') {
+      try {
+        trackBinding(
+          window.__iitcE2eReportConsoleError({
+            message: record.message,
+            stack: record.stack,
+            source: record.source,
+            pluginName: record.pluginName,
+            timestamp: record.timestamp,
+            hasObjectArg: hasObjectArg,
+            hasErrorArg: hasErrorArg,
+            stringPrefix: stringPrefix,
+          }),
+        );
+      } catch (_err) {
+        // Ignore synchronous binding delivery errors during teardown
+      }
+    }
+    return origError.apply(console, arguments);
   };
 })();
 `;
@@ -358,11 +472,53 @@ function buildIntelUrl(options: IitcLaunchOptions): string {
   return url.toString();
 }
 
+function serializeAndroidStubFunction(fn: (...args: unknown[]) => unknown): string {
+  const src = fn.toString().trim();
+  if (
+    src.startsWith('function') ||
+    src.startsWith('async function') ||
+    src.startsWith('(') ||
+    /^[a-zA-Z_$][\w$]*\s*=>/.test(src) ||
+    /^async\s*\(/.test(src) ||
+    /^async\s+[a-zA-Z_$][\w$]*\s*=>/.test(src)
+  ) {
+    return src;
+  }
+  if (/^async\s+[a-zA-Z_$][\w$]*\s*\(/.test(src)) {
+    return `async function ${src.slice('async'.length).trimStart()}`;
+  }
+  if (/^[a-zA-Z_$][\w$]*\s*\(/.test(src)) {
+    return `function ${src}`;
+  }
+  return src;
+}
+
+function serializeAndroidStubObject(
+  stub: Readonly<Record<string, unknown>>,
+): string {
+  const entries: string[] = [];
+  for (const [key, value] of Object.entries(stub)) {
+    const serializedKey = JSON.stringify(key);
+    if (typeof value === 'function') {
+      entries.push(
+        `${serializedKey}: ${serializeAndroidStubFunction(value as (...args: unknown[]) => unknown)}`,
+      );
+    } else if (value === undefined) {
+      entries.push(`${serializedKey}: undefined`);
+    } else {
+      entries.push(`${serializedKey}: ${JSON.stringify(value)}`);
+    }
+  }
+  return `{${entries.join(', ')}}`;
+}
+
 function buildAndroidStubScript(
   stub: boolean | Readonly<Record<string, unknown>>,
 ): string {
   const customEntries =
-    typeof stub === 'object' && stub !== null ? JSON.stringify(stub) : '{}';
+    typeof stub === 'object' && stub !== null
+      ? serializeAndroidStubObject(stub)
+      : '{}';
   return `(function () {
   var defaults = {
     bootFinished: function () {},
@@ -470,7 +626,8 @@ function isLikelyImageOrTileUrl(url: URL, resourceType: string): boolean {
 async function handleRoute(
   route: Route,
   intel: IntelMockController,
-  blockExternal: boolean,
+  blockExternalTiles: boolean,
+  blockExternalRequests: boolean,
 ): Promise<void> {
   const request = route.request();
   const rawUrl = request.url();
@@ -529,8 +686,8 @@ async function handleRoute(
     return;
   }
 
-  if (blockExternal) {
-    if (isLikelyImageOrTileUrl(url, request.resourceType())) {
+  if (isLikelyImageOrTileUrl(url, request.resourceType())) {
+    if (blockExternalTiles) {
       await route.fulfill({
         status: 200,
         contentType: 'image/png',
@@ -538,6 +695,11 @@ async function handleRoute(
       });
       return;
     }
+    await route.continue();
+    return;
+  }
+
+  if (blockExternalRequests) {
     if (request.resourceType() === 'script') {
       await route.fulfill({
         status: 200,
@@ -636,8 +798,89 @@ export async function launchIitc(
 
     const consoleMessages: ConsoleMessageEntry[] = [];
     const consoleErrors: string[] = [];
+    const trackedConsoleErrors: {
+      entry: ConsoleErrorEntry;
+      origin: 'js' | 'browser';
+      matched: boolean;
+      hasObjectArg: boolean;
+      hasErrorArg: boolean;
+      stringPrefix: string;
+    }[] = [];
     const pageErrors: Error[] = [];
     const deprecationWarnings: DeprecationWarning[] = [];
+
+    const hasObjectFormat = (text: string): boolean =>
+      text.includes('JSHandle@') ||
+      text.includes('{') ||
+      text.includes('[') ||
+      text.includes('Error:') ||
+      /\b\w*Error\b/.test(text);
+
+    const extractPrefixBeforeObject = (text: string): string => {
+      const idx = text.search(/JSHandle@|\{|\[|\b\w*Error:/);
+      return (idx === -1 ? text : text.slice(0, idx)).trim();
+    };
+
+    const findMatchingConsoleError = (
+      oppositeOrigin: 'js' | 'browser',
+      message: string,
+      timestamp: number,
+      hasObjectArg: boolean,
+      hasErrorArg: boolean,
+      stringPrefix: string,
+    ): number => {
+      // Pass 1: strict FIFO exact message match
+      const exactIdx = trackedConsoleErrors.findIndex(
+        (item) =>
+          !item.matched &&
+          item.origin === oppositeOrigin &&
+          item.entry.message === message,
+      );
+      if (exactIdx !== -1) {
+        return exactIdx;
+      }
+
+      // Pass 2: only pair mismatched formatting when the JS side passed an
+      // object/array/Error arg and the browser side rendered a matching object
+      // or Error representation within a short window.
+      return trackedConsoleErrors.findIndex((item) => {
+        if (item.matched || item.origin !== oppositeOrigin) {
+          return false;
+        }
+        const jsSideHasObject =
+          oppositeOrigin === 'js' ? item.hasObjectArg : hasObjectArg;
+        if (!jsSideHasObject) {
+          return false;
+        }
+        if (Math.abs(item.entry.timestamp - timestamp) >= 2_000) {
+          return false;
+        }
+        const jsMsg = oppositeOrigin === 'js' ? item.entry.message : message;
+        const browserMsg =
+          oppositeOrigin === 'browser' ? item.entry.message : message;
+        if (!hasObjectFormat(browserMsg)) {
+          return false;
+        }
+        const jsSideHasError =
+          oppositeOrigin === 'js' ? item.hasErrorArg : hasErrorArg;
+        if (jsSideHasError) {
+          const jsPrefix =
+            oppositeOrigin === 'js' ? item.stringPrefix : stringPrefix;
+          if (jsPrefix.length > 0) {
+            return (
+              browserMsg.startsWith(jsPrefix) &&
+              /\b\w*Error\b/.test(browserMsg)
+            );
+          }
+          return (
+            /\b\w*Error\b/.test(browserMsg) && browserMsg.includes(jsMsg)
+          );
+        }
+        const jsPrefix = extractPrefixBeforeObject(jsMsg);
+        const browserPrefix = extractPrefixBeforeObject(browserMsg);
+        return jsPrefix === browserPrefix;
+      });
+    };
 
     await activePage.exposeFunction(
       '__iitcE2eReportDeprecation',
@@ -649,15 +892,105 @@ export async function launchIitc(
       },
     );
 
+    await activePage.exposeFunction(
+      '__iitcE2eReportConsoleError',
+      (raw: unknown): void => {
+        const entry = parseConsoleErrorEntry(raw);
+        if (!entry) {
+          return;
+        }
+        const rawObj =
+          typeof raw === 'object' && raw !== null
+            ? (raw as Record<string, unknown>)
+            : null;
+        const hasObjectArg = rawObj?.hasObjectArg === true;
+        const hasErrorArg = rawObj?.hasErrorArg === true;
+        const stringPrefix =
+          typeof rawObj?.stringPrefix === 'string' ? rawObj.stringPrefix : '';
+        const matchIdx = findMatchingConsoleError(
+          'browser',
+          entry.message,
+          entry.timestamp,
+          hasObjectArg,
+          hasErrorArg,
+          stringPrefix,
+        );
+        if (matchIdx !== -1) {
+          const existing = trackedConsoleErrors[matchIdx];
+          if (existing) {
+            existing.origin = 'js';
+            existing.matched = true;
+            existing.hasObjectArg = hasObjectArg;
+            existing.hasErrorArg = hasErrorArg;
+            existing.stringPrefix = stringPrefix;
+            existing.entry = {
+              ...entry,
+              ...(existing.entry.location !== undefined
+                ? { location: existing.entry.location }
+                : {}),
+            };
+            return;
+          }
+        }
+        trackedConsoleErrors.push({
+          entry,
+          origin: 'js',
+          matched: false,
+          hasObjectArg,
+          hasErrorArg,
+          stringPrefix,
+        });
+      },
+    );
+
     activePage.on('console', (msg: ConsoleMessage) => {
+      const now = Date.now();
+      const text = msg.text();
       const entry: ConsoleMessageEntry = {
         type: msg.type(),
-        text: msg.text(),
-        timestamp: Date.now(),
+        text,
+        timestamp: now,
       };
       consoleMessages.push(entry);
       if (msg.type() === 'error') {
-        consoleErrors.push(msg.text());
+        consoleErrors.push(text);
+        const locationUrl = msg.location().url;
+        const location = locationUrl.length > 0 ? locationUrl : undefined;
+        const matchIdx = findMatchingConsoleError(
+          'js',
+          text,
+          now,
+          false,
+          false,
+          '',
+        );
+        if (matchIdx !== -1) {
+          const existing = trackedConsoleErrors[matchIdx];
+          if (existing) {
+            existing.matched = true;
+            if (location !== undefined && existing.entry.location === undefined) {
+              existing.entry = { ...existing.entry, location };
+            }
+            return;
+          }
+        }
+        const classified = classifyConsoleLocation(location ?? '');
+        trackedConsoleErrors.push({
+          entry: {
+            message: text,
+            source: classified.source,
+            ...(classified.pluginName !== undefined
+              ? { pluginName: classified.pluginName }
+              : {}),
+            ...(location !== undefined ? { location } : {}),
+            timestamp: now,
+          },
+          origin: 'browser',
+          matched: false,
+          hasObjectArg: false,
+          hasErrorArg: false,
+          stringPrefix: '',
+        });
       }
     });
 
@@ -665,9 +998,8 @@ export async function launchIitc(
       pageErrors.push(err);
     });
 
-    const blockExternal =
-      options.blockExternalTiles !== false &&
-      options.blockExternalRequests !== false;
+    const blockExternalTiles = options.blockExternalTiles !== false;
+    const blockExternalRequests = options.blockExternalRequests !== false;
 
     await activePage.route('**/*', async (route) => {
       if (closing) {
@@ -675,7 +1007,12 @@ export async function launchIitc(
         return;
       }
       try {
-        await handleRoute(route, intel, blockExternal);
+        await handleRoute(
+          route,
+          intel,
+          blockExternalTiles,
+          blockExternalRequests,
+        );
       } catch (err: unknown) {
         if (closing || isTeardownError(err)) {
           return;
@@ -757,6 +1094,15 @@ export async function launchIitc(
         });
     };
 
+    let afterBootPluginsLoaded = false;
+
+    const loadPlugin = async (plugin: PluginInput): Promise<void> => {
+      const scriptContent = await resolvePluginCode(plugin, nextPluginIndex);
+      nextPluginIndex += 1;
+      await activePage.addScriptTag({ content: scriptContent });
+      await flushPendingDeprecations();
+    };
+
     const waitForIitcReady = async (
       timeoutMs: number = DEFAULT_BOOT_TIMEOUT_MS,
     ): Promise<void> => {
@@ -768,6 +1114,12 @@ export async function launchIitc(
         undefined,
         { timeout: timeoutMs },
       );
+      if (!afterBootPluginsLoaded) {
+        afterBootPluginsLoaded = true;
+        for (const plugin of afterBootPlugins) {
+          await loadPlugin(plugin);
+        }
+      }
       await flushPendingDeprecations();
     };
 
@@ -1001,13 +1353,6 @@ export async function launchIitc(
       );
     };
 
-    const loadPlugin = async (plugin: PluginInput): Promise<void> => {
-      const scriptContent = await resolvePluginCode(plugin, nextPluginIndex);
-      nextPluginIndex += 1;
-      await activePage.addScriptTag({ content: scriptContent });
-      await flushPendingDeprecations();
-    };
-
     const getDeprecationWarnings = (
       filter?: DeprecationWarningFilter,
     ): readonly DeprecationWarning[] => {
@@ -1018,11 +1363,19 @@ export async function launchIitc(
       return deprecationWarnings.filter((w) => w.source === sourceFilter);
     };
 
+    const getConsoleErrors = (
+      filter?: ConsoleErrorFilter,
+    ): readonly ConsoleErrorEntry[] => {
+      const sourceFilter = filter?.source;
+      const entries = trackedConsoleErrors.map((item) => item.entry);
+      if (!sourceFilter || sourceFilter === 'all') {
+        return entries;
+      }
+      return entries.filter((entry) => entry.source === sourceFilter);
+    };
+
     if (options.autoWait !== false) {
       await waitForIitcReady(options.bootTimeoutMs ?? DEFAULT_BOOT_TIMEOUT_MS);
-      for (const plugin of afterBootPlugins) {
-        await loadPlugin(plugin);
-      }
     }
 
     return {
@@ -1046,6 +1399,7 @@ export async function launchIitc(
       loadPlugin,
       injectPlugin: loadPlugin,
       getConsoleMessages: () => [...consoleMessages],
+      getConsoleErrors,
       getPageErrors: () => [...pageErrors],
       getDeprecationWarnings,
       close,

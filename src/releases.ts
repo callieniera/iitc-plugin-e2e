@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -114,9 +114,14 @@ async function writeFileAtomic(
   content: string,
 ): Promise<void> {
   await fs.mkdir(path.dirname(filePath), { recursive: true });
-  const tempPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  await fs.writeFile(tempPath, content, 'utf8');
-  await fs.rename(tempPath, filePath);
+  const tempPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
+  try {
+    await fs.writeFile(tempPath, content, 'utf8');
+    await fs.rename(tempPath, filePath);
+  } catch (error: unknown) {
+    await fs.unlink(tempPath).catch(() => {});
+    throw error;
+  }
 }
 
 async function fetchWithDiskCache(
@@ -168,18 +173,20 @@ function parseArchiveHtmlListing(
   }));
 }
 
+const versionIndexLocks = new Map<string, Promise<void>>();
+
 async function readVersionIndex(cacheDir: string): Promise<VersionIndexMap> {
   const indexPath = path.join(cacheDir, 'version-index.json');
   const raw = await readFileIfExists(indexPath);
+  const result = Object.create(null) as VersionIndexMap;
   if (!raw) {
-    return {};
+    return result;
   }
   try {
     const parsed: unknown = JSON.parse(raw);
     if (!isRecord(parsed)) {
-      return {};
+      return result;
     }
-    const result: VersionIndexMap = {};
     for (const [key, value] of Object.entries(parsed)) {
       if (isVersionIndexRecord(value)) {
         result[key] = value;
@@ -187,25 +194,44 @@ async function readVersionIndex(cacheDir: string): Promise<VersionIndexMap> {
     }
     return result;
   } catch {
-    return {};
+    return result;
   }
 }
 
 async function writeVersionIndex(
   cacheDir: string,
-  index: VersionIndexMap,
+  updates: VersionIndexMap,
 ): Promise<void> {
-  const indexPath = path.join(cacheDir, 'version-index.json');
-  await writeFileAtomic(indexPath, JSON.stringify(index, null, 2));
+  const resolvedDir = path.resolve(cacheDir);
+  const previous = versionIndexLocks.get(resolvedDir) ?? Promise.resolve();
+  const next = previous
+    .catch(() => {})
+    .then(async () => {
+      const current = await readVersionIndex(cacheDir);
+      const merged = Object.create(null) as VersionIndexMap;
+      Object.assign(merged, current, updates);
+      const indexPath = path.join(cacheDir, 'version-index.json');
+      await writeFileAtomic(indexPath, JSON.stringify(merged, null, 2));
+    });
+  versionIndexLocks.set(resolvedDir, next);
+  try {
+    await next;
+  } finally {
+    if (versionIndexLocks.get(resolvedDir) === next) {
+      versionIndexLocks.delete(resolvedDir);
+    }
+  }
 }
 
 function findMatchingIndexEntry(
   index: VersionIndexMap,
   requestedVersion: string,
 ): VersionIndexRecord | null {
-  const exact = index[requestedVersion];
-  if (exact) {
-    return exact;
+  if (Object.hasOwn(index, requestedVersion)) {
+    const exact = index[requestedVersion];
+    if (exact) {
+      return exact;
+    }
   }
   for (const record of Object.values(index)) {
     if (matchesRequestedVersion(record.version, requestedVersion)) {
