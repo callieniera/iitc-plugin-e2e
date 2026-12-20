@@ -224,4 +224,4 @@ harness.intelMock.overrideRoute('/r/getPortalDetails', () => ({ error: 'RETRY' }
 
 ## License
 
-MIT
+MIT + NO CLAUDE License (MITNC-1.0)
